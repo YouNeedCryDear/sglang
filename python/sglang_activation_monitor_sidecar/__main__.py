@@ -36,6 +36,13 @@ def argument_parser():
     parser.add_argument(
         "--monitor", action="append", required=True, metavar="NAME=CHECKPOINT"
     )
+    parser.add_argument(
+        "--tap",
+        action="append",
+        default=[],
+        metavar="NAME=TAP_ID",
+        help="Optional activation tap override for a monitor (e.g. standalone .safetensors)",
+    )
     parser.add_argument("--feature-endpoint", default="tcp://127.0.0.1:5557")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=8001)
@@ -137,6 +144,14 @@ def main(argv=None):
         if not separator or not name or not checkpoint or name in monitors:
             parser.error("Each --monitor must have a unique NAME=CHECKPOINT")
         monitors[name] = checkpoint
+    tap_overrides: dict[str, tuple[str, ...]] = {}
+    for value in args.tap:
+        name, separator, tap_id = value.partition("=")
+        if not separator or not name or not tap_id:
+            parser.error("Each --tap must have NAME=TAP_ID")
+        if name not in monitors:
+            parser.error(f"--tap references unknown monitor {name!r}")
+        tap_overrides[name] = (*tap_overrides.get(name, ()), tap_id)
 
     import uvicorn
 
@@ -144,7 +159,10 @@ def main(argv=None):
     from .service import Sidecar, create_app
 
     service = Sidecar(
-        {name: build_scorer(path, args.device) for name, path in monitors.items()},
+        {
+            name: build_scorer(path, args.device, tap_ids=tap_overrides.get(name))
+            for name, path in monitors.items()
+        },
         state_store_bytes=args.state_store_bytes,
         input_score_cache_bytes=args.input_score_cache_bytes,
         state_store_protected_fraction=args.state_store_protected_fraction,

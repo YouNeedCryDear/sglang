@@ -12,7 +12,12 @@ from itertools import accumulate
 
 import torch
 import torch.nn.functional as F
-from sglang_activation_monitor_core.covariance import covariance_scores
+from sglang_activation_monitor_core.covariance import (
+    covariance_scores,
+    span_covariance_scores,
+)
+from sglang_activation_monitor_core.meanmax import meanmax_scores
+from sglang_activation_monitor_core.spans import CompiledSpanPatterns
 from sglang_activation_monitor_sidecar.checkpoint import (
     LoadedCheckpoint,
     load_checkpoint,
@@ -40,6 +45,19 @@ class AttentionHistory:
 class CovarianceHistory:
     position: int
     memory: torch.Tensor
+    span_count: torch.Tensor | None = None
+    kept_ids: torch.Tensor | None = None
+    kept_rows: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class MeanMaxHistory:
+    position: int
+    window_rows: torch.Tensor
+    running_max: torch.Tensor
+    pool_count: torch.Tensor
+    kept_ids: torch.Tensor | None = None
+    kept_rows: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -55,8 +73,11 @@ class ScoreResult:
 
 
 class _Scorer:
-    def __init__(self, checkpoint, device="cpu"):
-        self.projector = FeatureProjector(checkpoint, device)
+    uses_token_ids = False
+    sparse_scores = False
+
+    def __init__(self, checkpoint, device="cpu", *, tap_ids=None):
+        self.projector = FeatureProjector(checkpoint, device, tap_ids=tap_ids)
         self.checkpoint, self.config = self.projector.checkpoint, self.projector.config
         self.compatibility_id = self.projector.compatibility_id
         self.device, self.dtype = self.projector.device, self.projector.dtype
@@ -88,12 +109,24 @@ class _Scorer:
             ):
                 raise ValueError(f"Invalid history tensor {name!r}")
 
-    def score(self, hidden, history=None):
-        return self.score_features(self.projector.project(hidden), history)
+    def score(self, hidden, history=None, *, token_ids=None):
+        projected = self.projector.project(hidden)
+        if self.uses_token_ids:
+            return self.score_features(projected, history, token_ids=token_ids)
+        return self.score_features(projected, history)
 
-    def score_batch(self, features, histories):
+    def score_batch(self, features, histories, *, token_ids=None):
         if len(features) != len(histories):
             raise ValueError("One history is required per feature sequence")
+        if token_ids is not None:
+            if len(token_ids) != len(features):
+                raise ValueError("One token sequence is required per feature sequence")
+            return [
+                self.score_features(value, history, token_ids=tokens)
+                for value, history, tokens in zip(
+                    features, histories, token_ids, strict=True
+                )
+            ]
         return [
             self.score_features(value, history)
             for value, history in zip(features, histories, strict=True)
@@ -686,72 +719,311 @@ class LocalAttentionScorer(_MinGRUBase):
 
 
 class CovarianceScorer(_Scorer):
-    """Cumulative centered cross-covariance scorer over projected [u, v] pairs."""
+    """Cumulative or span-delimited second-moment / cross-covariance scorer."""
 
     history_window = 1
 
-    def __init__(self, checkpoint, device="cpu"):
-        super().__init__(checkpoint, device)
+    def __init__(self, checkpoint, device="cpu", *, tap_ids=None):
+        super().__init__(checkpoint, device, tap_ids=tap_ids)
         if self.config.architecture != "covariance":
             raise ValueError("Expected a covariance checkpoint")
         weights = self.checkpoint.weights
         self.readout_weight = weights["aggregation.readout"].to(self.device)
         self.readout_bias = weights["aggregation.bias"].to(self.device)
+        self.centered = self.config.centered
+        self.shared_projection = self.config.shared_projection
+        self.matrix_normalization = self.config.matrix_normalization
+        self.positive_classes = self.config.positive_classes
+        self.patterns = (
+            CompiledSpanPatterns(self.config.span_patterns)
+            if self.config.span_patterns is not None
+            else None
+        )
+        self.uses_token_ids = self.patterns is not None
+        self.sparse_scores = self.patterns is not None
         rank = self.config.rank
-        self.state_shapes = {"memory": ((rank * (rank + 2),), torch.float64)}
+        memory_width = rank * (rank + 2) if self.centered else rank * rank
+        shapes: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+            "memory": ((memory_width,), torch.float64)
+        }
+        if self.patterns is not None:
+            shapes["span_count"] = ((1,), torch.int64)
+            if self.patterns.kept_ids:
+                shapes["kept_ids"] = ((self.patterns.kept_ids,), torch.int64)
+            if self.patterns.kept_rows:
+                shapes["kept_rows"] = (
+                    (self.patterns.kept_rows, self.projector.output_width),
+                    self.dtype,
+                )
+        self.state_shapes = shapes
 
     def empty_history(self):
-        shape, dtype = self.state_shapes["memory"]
-        return CovarianceHistory(0, torch.zeros(shape, dtype=dtype, device=self.device))
+        mem_shape, mem_dtype = self.state_shapes["memory"]
+        memory = torch.zeros(mem_shape, dtype=mem_dtype, device=self.device)
+        if self.patterns is None:
+            return CovarianceHistory(0, memory)
+        span_count = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        kept_ids = (
+            torch.full(
+                (self.patterns.kept_ids,), -1, dtype=torch.int64, device=self.device
+            )
+            if self.patterns.kept_ids
+            else None
+        )
+        kept_rows = (
+            torch.zeros(
+                (self.patterns.kept_rows, self.projector.output_width),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            if self.patterns.kept_rows
+            else None
+        )
+        return CovarianceHistory(0, memory, span_count, kept_ids, kept_rows)
 
     def restore_history(self, position, rows):
         self._validate_rows(position, rows)
         if not position:
             return self.empty_history()
-        return CovarianceHistory(position, rows["memory"][-1])
+        return CovarianceHistory(
+            position,
+            rows["memory"][-1],
+            rows["span_count"][-1] if "span_count" in rows else None,
+            rows["kept_ids"][-1] if "kept_ids" in rows else None,
+            rows["kept_rows"][-1] if "kept_rows" in rows else None,
+        )
 
     def history_after(self, history, result):
         if not result.scores.shape[0]:
             return history
+        rows = result.state_rows
         return CovarianceHistory(
-            history.position + result.scores.shape[0], result.memory_after()
+            history.position + result.scores.shape[0],
+            result.memory_after(),
+            rows["span_count"][-1].clone() if "span_count" in rows else None,
+            rows["kept_ids"][-1].clone() if "kept_ids" in rows else None,
+            rows["kept_rows"][-1].clone() if "kept_rows" in rows else None,
         )
 
-    @torch.no_grad()
-    def score_features(self, features, history=None):
-        self._validate_features(features)
-        history = self.empty_history() if history is None else history
-        shape, dtype = self.state_shapes["memory"]
-        if (
-            history.position < 0
-            or history.memory.shape != shape
-            or history.memory.dtype != dtype
-            or history.memory.device != self.device
-        ):
+    def _validate_history(self, history):
+        if history.position < 0:
             raise ValueError(
                 "Covariance history does not match its position and layout"
             )
+        fields = {
+            "memory": history.memory,
+            "span_count": history.span_count,
+            "kept_ids": history.kept_ids,
+            "kept_rows": history.kept_rows,
+        }
+        for name, value in fields.items():
+            expected = self.state_shapes.get(name)
+            if expected is None:
+                if value is not None:
+                    raise ValueError(f"Unexpected covariance history tensor {name!r}")
+                continue
+            shape, dtype = expected
+            if (
+                value is None
+                or value.shape != shape
+                or value.dtype != dtype
+                or value.device != self.device
+            ):
+                raise ValueError(
+                    "Covariance history does not match its position and layout"
+                )
+
+    @torch.no_grad()
+    def score_features(self, features, history=None, *, token_ids=None):
+        self._validate_features(features)
+        history = self.empty_history() if history is None else history
+        self._validate_history(history)
         with torch.autocast(features.device.type, enabled=False):
-            scores, memory = covariance_scores(
+            if self.patterns is None:
+                scores, memory = covariance_scores(
+                    features,
+                    readout_weight=self.readout_weight,
+                    readout_bias=self.readout_bias,
+                    position=history.position,
+                    memory=history.memory,
+                    centered=self.centered,
+                    shared_projection=self.shared_projection,
+                    matrix_normalization=self.matrix_normalization,
+                    positive_classes=self.positive_classes,
+                )
+                return ScoreResult(scores, {"memory": memory})
+            if token_ids is None:
+                raise ValueError(
+                    "token_ids are required for span-delimited covariance scoring"
+                )
+            scores, state = span_covariance_scores(
                 features,
+                token_ids=token_ids,
+                patterns=self.patterns,
                 readout_weight=self.readout_weight,
                 readout_bias=self.readout_bias,
-                position=history.position,
                 memory=history.memory,
+                span_count=history.span_count,
+                kept_ids=history.kept_ids,
+                kept_rows=history.kept_rows,
+                centered=self.centered,
+                shared_projection=self.shared_projection,
+                matrix_normalization=self.matrix_normalization,
+                positive_classes=self.positive_classes,
             )
-        return ScoreResult(scores, {"memory": memory})
+            return ScoreResult(scores, state)
 
 
-def build_scorer(checkpoint, device="cpu"):
+class MeanMaxScorer(_Scorer):
+    """Rolling-window mean-max scorer, whole-sequence or span-delimited."""
+
+    history_window = 1
+
+    def __init__(self, checkpoint, device="cpu", *, tap_ids=None):
+        super().__init__(checkpoint, device, tap_ids=tap_ids)
+        if self.config.architecture != "meanmax":
+            raise ValueError("Expected a meanmax checkpoint")
+        self.window = self.config.window
+        self.patterns = (
+            CompiledSpanPatterns(self.config.span_patterns)
+            if self.config.span_patterns is not None
+            else None
+        )
+        self.uses_token_ids = self.patterns is not None
+        self.sparse_scores = self.patterns is not None
+        width = self.projector.output_width
+        shapes: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+            "window_rows": ((self.window, width), torch.float32),
+            "running_max": ((width,), torch.float32),
+            "pool_count": ((1,), torch.int64),
+        }
+        if self.patterns is not None:
+            if self.patterns.kept_ids:
+                shapes["kept_ids"] = ((self.patterns.kept_ids,), torch.int64)
+            if self.patterns.kept_rows:
+                shapes["kept_rows"] = (
+                    (self.patterns.kept_rows, width),
+                    self.dtype,
+                )
+        self.state_shapes = shapes
+
+    def empty_history(self):
+        width = self.projector.output_width
+        window_rows = torch.zeros(
+            (self.window, width), dtype=torch.float32, device=self.device
+        )
+        running_max = torch.full(
+            (width,), -torch.inf, dtype=torch.float32, device=self.device
+        )
+        pool_count = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        kept_ids = (
+            torch.full(
+                (self.patterns.kept_ids,), -1, dtype=torch.int64, device=self.device
+            )
+            if self.patterns is not None and self.patterns.kept_ids
+            else None
+        )
+        kept_rows = (
+            torch.zeros(
+                (self.patterns.kept_rows, width),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            if self.patterns is not None and self.patterns.kept_rows
+            else None
+        )
+        return MeanMaxHistory(
+            0, window_rows, running_max, pool_count, kept_ids, kept_rows
+        )
+
+    def restore_history(self, position, rows):
+        self._validate_rows(position, rows)
+        if not position:
+            return self.empty_history()
+        return MeanMaxHistory(
+            position,
+            rows["window_rows"][-1],
+            rows["running_max"][-1],
+            rows["pool_count"][-1],
+            rows["kept_ids"][-1] if "kept_ids" in rows else None,
+            rows["kept_rows"][-1] if "kept_rows" in rows else None,
+        )
+
+    def history_after(self, history, result):
+        if not result.scores.shape[0]:
+            return history
+        rows = result.state_rows
+        return MeanMaxHistory(
+            history.position + result.scores.shape[0],
+            rows["window_rows"][-1].clone(),
+            rows["running_max"][-1].clone(),
+            rows["pool_count"][-1].clone(),
+            rows["kept_ids"][-1].clone() if "kept_ids" in rows else None,
+            rows["kept_rows"][-1].clone() if "kept_rows" in rows else None,
+        )
+
+    def _validate_history(self, history):
+        if history.position < 0:
+            raise ValueError("MeanMax history does not match its position and layout")
+        fields = {
+            "window_rows": history.window_rows,
+            "running_max": history.running_max,
+            "pool_count": history.pool_count,
+            "kept_ids": history.kept_ids,
+            "kept_rows": history.kept_rows,
+        }
+        for name, value in fields.items():
+            expected = self.state_shapes.get(name)
+            if expected is None:
+                if value is not None:
+                    raise ValueError(f"Unexpected meanmax history tensor {name!r}")
+                continue
+            shape, dtype = expected
+            if (
+                value is None
+                or value.shape != shape
+                or value.dtype != dtype
+                or value.device != self.device
+            ):
+                raise ValueError(
+                    "MeanMax history does not match its position and layout"
+                )
+
+    @torch.no_grad()
+    def score_features(self, features, history=None, *, token_ids=None):
+        self._validate_features(features)
+        history = self.empty_history() if history is None else history
+        self._validate_history(history)
+        if self.patterns is not None and token_ids is None:
+            raise ValueError(
+                "token_ids are required for span-delimited meanmax scoring"
+            )
+        with torch.autocast(features.device.type, enabled=False):
+            scores, state = meanmax_scores(
+                features,
+                window=self.window,
+                window_rows=history.window_rows,
+                running_max=history.running_max,
+                pool_count=history.pool_count,
+                token_ids=token_ids,
+                patterns=self.patterns,
+                kept_ids=history.kept_ids,
+                kept_rows=history.kept_rows,
+            )
+        return ScoreResult(scores, state)
+
+
+def build_scorer(checkpoint, device="cpu", *, tap_ids=None):
     loaded = (
         checkpoint
         if isinstance(checkpoint, LoadedCheckpoint)
-        else load_checkpoint(checkpoint)
+        else load_checkpoint(checkpoint, tap_ids=tap_ids)
     )
     cls = {
         "linear": StatelessScorer,
         "mlp": StatelessScorer,
         "covariance": CovarianceScorer,
+        "meanmax": MeanMaxScorer,
         "mingru": MinGRUScorer,
         "local_attention_mingru": LocalAttentionScorer,
     }[loaded.config.architecture]

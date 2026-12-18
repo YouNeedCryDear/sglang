@@ -57,6 +57,7 @@ class _EpochState(msgspec.Struct):
 class ProbeConfig(msgspec.Struct, forbid_unknown_fields=True):
     name: str
     checkpoint: str
+    tap_ids: tuple[str, ...] | None = None
 
 
 def validate_configuration(config):
@@ -425,7 +426,12 @@ class SidecarBinding:
         self.input_origins = ()
         projection_device = allocation.device if allocation.tp_rank == 0 else "cpu"
         self.projectors = tuple(
-            (p.name, FeatureProjector(Path(p.checkpoint), projection_device))
+            (
+                p.name,
+                FeatureProjector(
+                    Path(p.checkpoint), projection_device, tap_ids=p.tap_ids
+                ),
+            )
             for p in msgspec.convert(
                 cfg.activation_monitor_sidecar_probes, type=list[ProbeConfig]
             )

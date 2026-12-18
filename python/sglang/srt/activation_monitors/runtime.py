@@ -235,12 +235,24 @@ class ResidualProbeCapture:
     def __init__(self, runtime: MonitorRuntime, tap_specs: Mapping[str, TapSpec]):
         self.runtime = runtime
         self.tap_specs = tap_specs
+        self.capture_sites = {
+            (tap_specs[tap_id].layer_id, tap_specs[tap_id].location): tap_id
+            for tap_id in runtime.tap_ids
+        }
         self.capture_layers = {
-            tap_specs[tap_id].layer_id: tap_id for tap_id in runtime.tap_ids
+            tap_specs[tap_id].layer_id: tap_id
+            for tap_id in runtime.tap_ids
+            if tap_specs[tap_id].location in ("layer_input", "before_final_norm")
         }
 
-    def capture(self, layer_id: int, hidden: torch.Tensor) -> None:
-        tap_id = self.capture_layers[layer_id]
+    def capture(
+        self, layer_id: int, hidden: torch.Tensor, *, location: str | None = None
+    ) -> None:
+        tap_id = (
+            self.capture_layers[layer_id]
+            if location is None
+            else self.capture_sites[(layer_id, location)]
+        )
         spec = self.tap_specs[tap_id]
         if hidden.shape[1:] != spec.token_shape or hidden.dtype != spec.dtype:
             raise ValueError(f"Residual capture does not match declared tap {tap_id!r}")
@@ -251,9 +263,13 @@ class ResidualProbeCapture:
 
 
 def residual_tap_specs(model: ResidualCaptureModel, dtype: torch.dtype):
-    count = model.config.num_hidden_layers
-    return {
-        tap_id: TapSpec(
+    count = model.get_residual_capture_num_layers()
+    locations = model.get_supported_tap_locations()
+    specs: dict[str, TapSpec] = {}
+    for i in range(count + 1):
+        layout = model.get_residual_capture_layout(i, dtype)
+        tap_id = f"layer.{i}.input" if i < count else "model.final_residual"
+        specs[tap_id] = TapSpec(
             tap_id=tap_id,
             layer_id=i,
             location="layer_input" if i < count else "before_final_norm",
@@ -262,10 +278,18 @@ def residual_tap_specs(model: ResidualCaptureModel, dtype: torch.dtype):
             dtype=layout.dtype,
             feature_order=layout.feature_order,
         )
-        for i in range(count + 1)
-        for layout in [model.get_residual_capture_layout(i, dtype)]
-        for tap_id in [f"layer.{i}.input" if i < count else "model.final_residual"]
-    }
+        if i < count and "attn_input" in locations:
+            attn_tap_id = f"layer.{i}.attn_input"
+            specs[attn_tap_id] = TapSpec(
+                tap_id=attn_tap_id,
+                layer_id=i,
+                location="attn_input",
+                representation="normalized_residual",
+                token_shape=layout.token_shape,
+                dtype=layout.dtype,
+                feature_order=layout.feature_order,
+            )
+    return specs
 
 
 def create_monitor_runtime(

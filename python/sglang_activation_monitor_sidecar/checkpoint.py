@@ -11,11 +11,17 @@ from typing import Literal
 import msgspec
 import torch
 from sglang_activation_monitor_core.checkpoint import (
+    config_digest as compute_config_digest,
+)
+from sglang_activation_monitor_core.checkpoint import (
     covariance_tensor_shapes,
 )
 from sglang_activation_monitor_core.checkpoint import load_checkpoint as load_artifact
 from sglang_activation_monitor_core.checkpoint import (
+    load_safetensors_checkpoint,
+    meanmax_tensor_shapes,
     mlp_tensor_shapes,
+    normalize_tap_id,
     validate_tensors,
 )
 from sglang_activation_monitor_core.linear import LinearProjection
@@ -24,6 +30,9 @@ from sglang_activation_monitor_core.schemas import (
 )
 from sglang_activation_monitor_core.schemas import (
     LinearCheckpoint,
+)
+from sglang_activation_monitor_core.schemas import (
+    MeanMaxCheckpoint as BaseMeanMaxCheckpoint,
 )
 from sglang_activation_monitor_core.schemas import MLPCheckpoint as BaseMLPCheckpoint
 from sglang_activation_monitor_core.schemas import ModelIdentity as ModelIdentity
@@ -67,6 +76,19 @@ class CovarianceCheckpoint(BaseCovarianceCheckpoint):
 
     def tensor_shapes(self):
         return covariance_tensor_shapes(self)
+
+
+class MeanMaxCheckpoint(BaseMeanMaxCheckpoint):
+    """Keep the sidecar's strict output metadata and single nonempty tap."""
+
+    outputs: tuple[OutputSpec, ...]
+
+    def __post_init__(self):
+        _validate_tap(self.tap_ids)
+        super().__post_init__()
+
+    def tensor_shapes(self):
+        return meanmax_tensor_shapes(self)
 
 
 class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
@@ -151,7 +173,13 @@ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
 
 @dataclass(frozen=True)
 class LoadedCheckpoint:
-    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint | CovarianceCheckpoint
+    config: (
+        ProbeCheckpoint
+        | MLPCheckpoint
+        | LinearCheckpoint
+        | CovarianceCheckpoint
+        | MeanMaxCheckpoint
+    )
     weights: dict[str, torch.Tensor]
     config_digest: str
     weights_digest: str
@@ -164,20 +192,39 @@ class LoadedCheckpoint:
         ).hexdigest()
 
 
-def load_checkpoint(path: str | Path) -> LoadedCheckpoint:
+def load_checkpoint(
+    path: str | Path, *, tap_ids: tuple[str, ...] | None = None
+) -> LoadedCheckpoint:
     path = Path(path)
+    if path.is_file() or path.suffix.lower() == ".safetensors":
+        config, weights, cfg_digest, digest = load_safetensors_checkpoint(
+            path,
+            covariance_schema=CovarianceCheckpoint,
+            meanmax_schema=MeanMaxCheckpoint,
+            output_spec_type=OutputSpec,
+            tap_ids=tap_ids,
+            description="Probe",
+        )
+        validate_tensors(weights, config.tensor_shapes())
+        return LoadedCheckpoint(config, weights, cfg_digest, digest)
+
     raw = (path / "config.json").read_bytes()
     metadata = msgspec.json.decode(raw, type=dict)
     schema = {
         "linear": LinearCheckpoint,
         "mlp": MLPCheckpoint,
         "covariance": CovarianceCheckpoint,
+        "meanmax": MeanMaxCheckpoint,
     }.get(metadata.get("architecture"), ProbeCheckpoint)
-    config, weights, config_digest, digest = load_artifact(
+    config, weights, cfg_digest, digest = load_artifact(
         path, schema, raw=raw, description="Probe"
     )
+    if tap_ids is not None:
+        normalized = tuple(normalize_tap_id(t) for t in tap_ids)
+        config = msgspec.structs.replace(config, tap_ids=normalized)
+        cfg_digest = compute_config_digest(msgspec.json.encode(config))
     if isinstance(config, LinearCheckpoint):
         LinearProjection(config, weights)
     else:
         validate_tensors(weights, config.tensor_shapes())
-    return LoadedCheckpoint(config, weights, config_digest, digest)
+    return LoadedCheckpoint(config, weights, cfg_digest, digest)

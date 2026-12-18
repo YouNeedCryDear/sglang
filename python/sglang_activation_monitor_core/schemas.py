@@ -46,6 +46,68 @@ class RMSNormalization(msgspec.Struct, forbid_unknown_fields=True):
             raise ValueError("RMS normalization epsilon must be finite and positive")
 
 
+TokenMatcher = int | tuple[int, ...]
+
+
+def _validate_token_pattern(pattern: tuple[TokenMatcher, ...], label: str) -> None:
+    if not pattern:
+        raise ValueError(f"Span {label} pattern must be nonempty")
+    for item in pattern:
+        if type(item) is int:
+            if item < 0:
+                raise ValueError(
+                    f"Span {label} pattern token IDs must be nonnegative ints"
+                )
+        elif isinstance(item, tuple):
+            if (
+                not item
+                or any(type(token) is not int or token < 0 for token in item)
+                or len(set(item)) != len(item)
+            ):
+                raise ValueError(
+                    f"Span {label} alternatives must be unique nonnegative ints"
+                )
+        else:
+            raise ValueError(
+                f"Span {label} pattern entries must be int or tuple of ints"
+            )
+
+
+class SpanPatterns(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Token-ID sequence patterns that open and close a scoring span.
+
+    Each position matches either one token ID or any ID in a tuple of
+    alternatives. Matching an opening pattern starts a new span from the
+    opener's rows; matching a closing pattern folds through the closer, emits
+    the span score, and closes the span.
+    """
+
+    opening: tuple[TokenMatcher, ...]
+    closing: tuple[TokenMatcher, ...]
+
+    def __post_init__(self):
+        _validate_token_pattern(self.opening, "opening")
+        _validate_token_pattern(self.closing, "closing")
+
+
+class CovariancePowerNormalization(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True
+):
+    """Row/column energy power normalization: F_ij = C_ij / ((a_i + eps)(b_j + eps))^p."""
+
+    type: Literal["row_col_energy"] = "row_col_energy"
+    epsilon: float = 1e-4
+    power: float = 0.1875
+
+    def __post_init__(self):
+        if not math.isfinite(self.epsilon) or self.epsilon <= 0:
+            raise ValueError("Matrix normalization epsilon must be finite and positive")
+        if not math.isfinite(self.power) or self.power < 0:
+            raise ValueError(
+                "Matrix normalization power must be finite and nonnegative"
+            )
+
+
 class MLPCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
     format_version: Literal[1]
     architecture: Literal["mlp"]
@@ -104,6 +166,25 @@ class CovarianceCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
     compute_dtype: Literal["float32", "bfloat16"] = "float32"
     weights_dtype: Literal["float32"] = "float32"
     weights_sha256: str | None = None
+    centered: bool = True
+    shared_projection: bool = False
+    matrix_normalization: CovariancePowerNormalization | None = None
+    positive_classes: tuple[int, ...] | None = None
+    readout_classes: int | None = None
+    span_patterns: SpanPatterns | None = None
+    threshold: float | None = None
+
+    @property
+    def num_readout_classes(self) -> int:
+        return (
+            self.readout_classes
+            if self.readout_classes is not None
+            else len(self.outputs)
+        )
+
+    @property
+    def projection_size(self) -> int:
+        return self.rank if self.shared_projection else 2 * self.rank
 
     def __post_init__(self):
         validate_monitor_specs(self.tap_ids, self.outputs)
@@ -111,3 +192,55 @@ class CovarianceCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
             raise ValueError("Covariance monitor needs one tap and positive dimensions")
         if Path(self.weights).is_absolute():
             raise ValueError("Monitor weights must be relative to the checkpoint")
+        if self.threshold is not None and not math.isfinite(self.threshold):
+            raise ValueError("Monitor threshold must be finite")
+        classes = self.num_readout_classes
+        if classes <= 0:
+            raise ValueError("Covariance readout_classes must be positive")
+        if self.positive_classes is None:
+            if self.readout_classes is not None and self.readout_classes != len(
+                self.outputs
+            ):
+                raise ValueError(
+                    "readout_classes must match outputs length when positive_classes is unset"
+                )
+        else:
+            if len(self.outputs) != 1:
+                raise ValueError(
+                    "Covariance log-odds reduction requires exactly one declared output"
+                )
+            pos = self.positive_classes
+            if (
+                classes < 2
+                or not 0 < len(set(pos)) == len(pos) < classes
+                or any(type(c) is not int or not 0 <= c < classes for c in pos)
+            ):
+                raise ValueError(
+                    f"positive_classes must be a nonempty proper subset of 0..{classes - 1}"
+                )
+
+
+class MeanMaxCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
+    format_version: Literal[1]
+    architecture: Literal["meanmax"]
+    base_model: ModelIdentity
+    weights: str
+    tap_ids: tuple[str, ...]
+    outputs: tuple[OutputSpec, ...]
+    hidden_size: int
+    window: int
+    normalization: RMSNormalization | None = None
+    span_patterns: SpanPatterns | None = None
+    compute_dtype: Literal["float32", "bfloat16"] = "float32"
+    weights_dtype: Literal["float32"] = "float32"
+    weights_sha256: str | None = None
+    threshold: float | None = None
+
+    def __post_init__(self):
+        validate_monitor_specs(self.tap_ids, self.outputs)
+        if len(self.tap_ids) != 1 or min(self.hidden_size, self.window) <= 0:
+            raise ValueError("MeanMax monitor needs one tap and positive dimensions")
+        if Path(self.weights).is_absolute():
+            raise ValueError("Monitor weights must be relative to the checkpoint")
+        if self.threshold is not None and not math.isfinite(self.threshold):
+            raise ValueError("Monitor threshold must be finite")

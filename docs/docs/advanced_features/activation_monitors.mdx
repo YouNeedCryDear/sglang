@@ -160,7 +160,7 @@ retain normal engine error handling.
 ## Sidecar feature export
 
 Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru` /
-`covariance` checkpoint at `/models/probe`:
+`covariance` / `meanmax` checkpoint at `/models/probe`:
 
 ```bash
 python -m sglang.launch_server \
@@ -199,13 +199,37 @@ sequence up to that token. Its checkpoint format:
 }
 ```
 
-Its FP32 tensors are `input_norm.weight`, `weight` and `bias` (`2 * rank` rows,
-`u` first), `aggregation.readout` (one `rank` x `rank` matrix per output, rows
+Its FP32 tensors are `input_norm.weight`, `weight` and `bias` (`2 * rank` rows
+with `u` first, or `rank` rows when `shared_projection` is `true`),
+`aggregation.readout` (one `rank` x `rank` matrix per readout class, rows
 indexing `u` and columns `v`), and `aggregation.bias`. `compute_dtype` is
 `float32` or `bfloat16`, the dtypes the export carries. Omit `normalization` and
-`input_norm.weight` for a checkpoint trained without normalization. The consumer
-keeps `rank * (rank + 2)` FP64 running sums per cached token; size its
-[history store](#size-the-history-store) for them.
+`input_norm.weight` for a checkpoint trained without normalization.
+
+Optional `covariance` extensions support uncentered second-moment pooling
+(`"centered": false`), shared projection (`"shared_projection": true`),
+row/column energy power normalization
+(`"matrix_normalization": {"type": "power", "eps": 1e-4, "power": 0.1875}`),
+log-odds reduction over positive class indices (`"positive_classes": [1]` with
+`"readout_classes": 2`), and token-delimited spans
+(`"span_patterns": {"opening": [...], "closing": [...]}`) that reset on opening
+token patterns and emit scores on closing token patterns (leaving non-closing
+tokens invalid/`null`). The consumer keeps `rank * (rank + 2)` (centered) or
+`rank * rank` (uncentered) FP64 running sums per cached token, plus span state
+when `span_patterns` is configured; size its
+[history store](#size-the-history-store) accordingly.
+
+A `meanmax` probe exports projected per-token scores and aggregates them with a
+rolling `window`-token mean-max pool (optionally delimited by `span_patterns`).
+Standalone `format_version: 2` `.safetensors` checkpoints with embedded
+`aggregation` metadata (for `covariance` or `meanmax`) can also be loaded
+directly; tap IDs are resolved from a sibling/parent `probes.toml` manifest (with
+hook paths such as `*.layers.<N>.self_attn@input` normalized to
+`layer.<N>.attn_input`) or overridden via `tap_ids` in
+`--activation-monitor-sidecar-probes` and `--tap NAME=TAP_ID` on the sidecar CLI.
+Models whose `ResidualCaptureModel` declares `attn_input` (such as Kimi K3 /
+K3.1) expose `layer.<N>.attn_input` in addition to `layer.<N>.input` and
+`model.final_residual`.
 
 Cached tokens carry a 16-byte computation ID shared by all exported probes.
 The ID follows full-token KV through moves, CPU backup, PD and HiCache; recomputing

@@ -12,12 +12,13 @@ from sglang_activation_monitor_sidecar.features import FeatureProjector
 from sglang_activation_monitor_sidecar.scorers import ScoreResult, build_scorer
 from sglang_activation_monitor_sidecar.service import Sidecar
 from sglang_activation_monitor_sidecar.store import PrefixStore
-from test_covariance import score_in_calls
+from test_covariance import make_v2_covariance_safetensors, score_in_calls
 from test_features import (
     make_checkpoint,
     make_covariance_checkpoint,
     make_mlp_checkpoint,
 )
+from test_meanmax import make_meanmax_checkpoint, make_v2_meanmax_safetensors
 
 from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
 from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
@@ -31,7 +32,12 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 class TestSidecarCuda(unittest.TestCase):
     def test_concat_projection_cuda_graph_replay(self):
         for checkpoint, streams, dtype in product(
-            (make_checkpoint, make_mlp_checkpoint, make_covariance_checkpoint),
+            (
+                make_checkpoint,
+                make_mlp_checkpoint,
+                make_covariance_checkpoint,
+                make_meanmax_checkpoint,
+            ),
             (1, 2, 3, 5),
             ("float32", "bfloat16"),
         ):
@@ -196,6 +202,40 @@ class TestSidecarCuda(unittest.TestCase):
             features = gpu.projector.project(hidden.to(gpu.device))
             scores, _ = score_in_calls(gpu, features, (1, 4, 28))
             torch.testing.assert_close(scores.cpu(), expected, atol=6e-6, rtol=2e-5)
+
+    def test_generalized_covariance_and_meanmax_span_scorers_on_cuda(self):
+        span_patterns = {"opening": [10, 20], "closing": [30, [40, 41]]}
+        token_ids = (99, 10, 20, 5, 6, 30, 40, 10, 20, 7, 8, 9, 30, 41, 10, 20)
+        hidden = torch.sin(
+            torch.arange(len(token_ids) * 7, dtype=torch.float32).reshape(-1, 7)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cov_dir = Path(directory) / "cov"
+            mm_dir = Path(directory) / "mm"
+            cov_dir.mkdir()
+            mm_dir.mkdir()
+            cov_path = cov_dir / "cov.safetensors"
+            make_v2_covariance_safetensors(
+                cov_path, span_patterns=span_patterns, positive=(1, 2)
+            )
+            mm_path = mm_dir / "mm.safetensors"
+            make_v2_meanmax_safetensors(mm_path, window=4, span_patterns=span_patterns)
+
+            for path in (cov_path, mm_path):
+                cpu = build_scorer(path, "cpu")
+                gpu = build_scorer(path, "cuda")
+                expected = cpu.score(hidden, token_ids=token_ids).scores
+                features = gpu.projector.project(hidden.to(gpu.device))
+                full = gpu.score_features(features, token_ids=token_ids).scores
+                split, _ = score_in_calls(
+                    gpu, features, (2, 4, 5, 5), token_ids=token_ids
+                )
+                torch.testing.assert_close(
+                    full.cpu(), expected, atol=6e-6, rtol=2e-5, equal_nan=True
+                )
+                torch.testing.assert_close(
+                    split.cpu(), expected, atol=6e-6, rtol=2e-5, equal_nan=True
+                )
 
     def test_packed_requests_preserve_history_boundaries(self):
         for architecture, pool_window in (

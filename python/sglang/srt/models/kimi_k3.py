@@ -9,8 +9,8 @@
 import logging
 import re
 from array import array
-from collections.abc import Iterable
-from functools import cached_property
+from collections.abc import Callable, Iterable
+from functools import cached_property, partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -38,8 +38,12 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
+    AuxHiddenStateConsumer,
     AuxHiddenStateList,
     AuxHiddenStatePacker,
+    ResidualCaptureModel,
+    consumer_wants_site,
+    dispatch_consumer_capture,
 )
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.communication.dense_dwdp import DenseDwdp
@@ -3539,16 +3543,29 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        capture_attn_input: Optional[Callable[[torch.Tensor], None]] = None,
     ) -> torch.Tensor:
         if not get_forward().sp_active:
-            return self._attend(hidden_states, positions, forward_batch, zero_allocator)
+            return self._attend(
+                hidden_states,
+                positions,
+                forward_batch,
+                zero_allocator,
+                capture_attn_input=capture_attn_input,
+            )
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens(), buffer=self._sp_gather_buffer
         )
         with get_forward().scoped(sp_active=False):
-            partial = self._attend(rows, positions, forward_batch, zero_allocator)
-        return k3_sp_collective.sp_reduce_scatter(partial)
+            partial_out = self._attend(
+                rows,
+                positions,
+                forward_batch,
+                zero_allocator,
+                capture_attn_input=capture_attn_input,
+            )
+        return k3_sp_collective.sp_reduce_scatter(partial_out)
 
     def _attend(
         self,
@@ -3556,12 +3573,16 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        capture_attn_input: Optional[Callable[[torch.Tensor], None]] = None,
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
         # (matching the idle skip in other DP-attention models).
         if forward_batch.forward_mode.is_idle():
             return hidden_states
+
+        if capture_attn_input is not None:
+            capture_attn_input(hidden_states)
 
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
@@ -3599,6 +3620,7 @@ class KimiK3DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
+        capture_attn_input: Optional[Callable[[torch.Tensor], None]] = None,
     ) -> torch.Tensor:
         if self._dense_dwdp is not None:
             self._dense_dwdp.on_layer_start(self.layer_idx)
@@ -3606,7 +3628,11 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
         hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
+            hidden_states,
+            positions,
+            forward_batch,
+            zero_allocator,
+            capture_attn_input=capture_attn_input,
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if self._dense_dwdp is not None:
@@ -3644,6 +3670,30 @@ class KimiK3DecoderLayer(nn.Module):
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 
+class _ResidualBoundaryCollector:
+    """Route a layer-boundary capture to an aux accumulator and/or monitor consumer."""
+
+    def __init__(
+        self,
+        aux: Optional[AuxHiddenStateAccumulator],
+        consumer: Optional[AuxHiddenStateConsumer],
+        layer_id: int,
+        location: str,
+    ) -> None:
+        self._aux = aux
+        self._consumer = consumer
+        self._layer_id = layer_id
+        self._location = location
+
+    def capture(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
+        if self._consumer is not None:
+            dispatch_consumer_capture(
+                self._consumer, self._layer_id, hidden, self._location
+            )
+        if self._aux is not None:
+            self._aux.capture(hidden, owned=owned)
+
+
 class KimiK3LinearModel(nn.Module):
     """K3 language-model backbone."""
 
@@ -3657,6 +3707,7 @@ class KimiK3LinearModel(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self.aux_hidden_state_consumer: Optional[AuxHiddenStateConsumer] = None
         self._dp_attention = is_dp_attention_enabled()
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
@@ -3837,6 +3888,7 @@ class KimiK3LinearModel(nn.Module):
                 ),
             )
 
+        consumer = self.aux_hidden_state_consumer
         packs_aux = self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
             AuxHiddenStatePacker.for_batch(
@@ -3852,6 +3904,19 @@ class KimiK3LinearModel(nn.Module):
         # next read would form, captured after the layer.
         captures_at_input = self.attn_bank is None
         if (
+            not captures_at_input
+            and self.pp_group.is_first_rank
+            and consumer_wants_site(consumer, self.start_layer, "layer_input")
+        ):
+            initial_capture = residual_batch.snapshot(hidden_states, forward_batch)
+            if get_forward().sp_active:
+                initial_capture = layernorm_sp.sp_exit_gather(
+                    initial_capture, num_tokens=layernorm_sp.sp_num_tokens()
+                )
+            dispatch_consumer_capture(
+                consumer, self.start_layer, initial_capture, "layer_input"
+            )
+        if (
             self.dspark_layers_to_capture is not None
             and not self.pp_group.is_first_rank
         ):
@@ -3864,29 +3929,62 @@ class KimiK3LinearModel(nn.Module):
                     )
                 )
         for i in range(self.start_layer, self.end_layer):
+            want_dspark_in = captures_at_input and i - 1 in captures
+            want_consumer_in = captures_at_input and consumer_wants_site(
+                consumer, i, "layer_input"
+            )
+            if want_consumer_in:
+                layer_capture_gathered = _ResidualBoundaryCollector(
+                    aux_hidden_states if want_dspark_in else None,
+                    consumer,
+                    i,
+                    "layer_input",
+                )
+            elif want_dspark_in:
+                layer_capture_gathered = aux_hidden_states
+            else:
+                layer_capture_gathered = None
+            attn_capture = (
+                partial(dispatch_consumer_capture, consumer, i, location="attn_input")
+                if consumer_wants_site(consumer, i, "attn_input")
+                else None
+            )
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states = self.layers[i](
                     positions=positions,
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
                     zero_allocator=zero_allocator,
-                    capture_gathered=(
-                        aux_hidden_states
-                        if captures_at_input and i - 1 in captures
-                        else None
-                    ),
+                    capture_gathered=layer_capture_gathered,
+                    capture_attn_input=attn_capture,
                 )
-            if (
-                not captures_at_input
-                and i in captures
-                and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
+            if not captures_at_input and (
+                i + 1 < self.end_layer or self.pp_group.is_last_rank
             ):
-                capture = self._dspark_capture_stream(i, hidden_states, forward_batch)
-                if get_forward().sp_active:
-                    capture = layernorm_sp.sp_exit_gather(
-                        capture, num_tokens=layernorm_sp.sp_num_tokens()
+                next_layer_id = i + 1
+                next_location = (
+                    "layer_input"
+                    if next_layer_id < self.end_layer
+                    else "before_final_norm"
+                )
+                want_dspark_out = i in captures
+                want_consumer_out = consumer_wants_site(
+                    consumer, next_layer_id, next_location
+                )
+                if want_dspark_out or want_consumer_out:
+                    capture = self._dspark_capture_stream(
+                        i, hidden_states, forward_batch
                     )
-                aux_hidden_states.append(capture)
+                    if get_forward().sp_active:
+                        capture = layernorm_sp.sp_exit_gather(
+                            capture, num_tokens=layernorm_sp.sp_num_tokens()
+                        )
+                    if want_consumer_out:
+                        dispatch_consumer_capture(
+                            consumer, next_layer_id, capture, next_location
+                        )
+                    if want_dspark_out:
+                        aux_hidden_states.append(capture)
 
         if not self.pp_group.is_last_rank:
             if self.attn_bank is not None:
@@ -3904,19 +4002,32 @@ class KimiK3LinearModel(nn.Module):
                 )
             return proxy_tensors
 
+        want_dspark_final = captures_at_input and self.end_layer - 1 in captures
+        want_consumer_final = captures_at_input and consumer_wants_site(
+            consumer, self.end_layer, "before_final_norm"
+        )
+        if want_consumer_final:
+            final_capture = _ResidualBoundaryCollector(
+                aux_hidden_states if want_dspark_final else None,
+                consumer,
+                self.end_layer,
+                "before_final_norm",
+            ).capture
+        elif want_dspark_final:
+            final_capture = aux_hidden_states.capture
+        else:
+            final_capture = None
         hidden_states = residual_batch.final_norm(
             hidden_states,
             forward_batch,
             self._final_read,
-            capture=(
-                aux_hidden_states.capture
-                if captures_at_input and self.end_layer - 1 in captures
-                else None
-            ),
+            capture=final_capture,
             skip_empty=True,
         )
         if self.attn_bank is not None:
             self.attn_bank.close()
+        if consumer is not None:
+            consumer.finish(hidden_states.shape[0])
 
         if packs_aux:
             return hidden_states, aux_hidden_states.finalize()
@@ -3966,8 +4077,11 @@ class KimiK3LinearModel(nn.Module):
         )
 
 
-class KimiK3LinearForCausalLM(nn.Module):
+class KimiK3LinearForCausalLM(ResidualCaptureModel, nn.Module):
     """Text-only K3 causal LM."""
+
+    def get_supported_tap_locations(self) -> tuple[str, ...]:
+        return ("layer_input", "attn_input")
 
     # route_radix (896 experts, top-16) has no DP padding-row mask: masking after
     # it would cost two fill launches per MoE layer and the fused route + quant
@@ -4556,7 +4670,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             break
 
 
-class KimiK3ForConditionalGeneration(nn.Module):
+class KimiK3ForConditionalGeneration(ResidualCaptureModel, nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
 
     moe_skips_dp_pad_rows = KimiK3LinearForCausalLM.moe_skips_dp_pad_rows
@@ -4726,6 +4840,27 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             return 0
         return self.language_model.get_aux_hidden_states_width()
+
+    def _require_language_model(self) -> KimiK3LinearForCausalLM:
+        if self.language_model is None:
+            raise ValueError("Residual capture is not available in encoder-only mode")
+        return self.language_model
+
+    def get_residual_capture_num_layers(self) -> int:
+        return self._require_language_model().get_residual_capture_num_layers()
+
+    def get_residual_capture_layout(self, layer_id: int, dtype: torch.dtype):
+        return self._require_language_model().get_residual_capture_layout(
+            layer_id, dtype
+        )
+
+    def get_supported_tap_locations(self) -> tuple[str, ...]:
+        return self._require_language_model().get_supported_tap_locations()
+
+    def set_aux_hidden_state_consumer(
+        self, consumer: AuxHiddenStateConsumer
+    ) -> None:
+        self._require_language_model().set_aux_hidden_state_consumer(consumer)
 
     def preprocess_mm_for_encoder(
         self,
