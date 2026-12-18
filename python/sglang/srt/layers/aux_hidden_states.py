@@ -21,9 +21,36 @@ class AuxHiddenStateConsumer(Protocol):
 
     capture_layers: Collection[int]
 
-    def capture(self, layer_id: int, hidden: torch.Tensor) -> None: ...
+    def capture(
+        self, layer_id: int, hidden: torch.Tensor, *, location: Optional[str] = None
+    ) -> None: ...
 
     def finish(self, rows: int) -> None: ...
+
+
+def consumer_wants_site(
+    consumer: Optional[AuxHiddenStateConsumer], layer_id: int, location: str
+) -> bool:
+    if consumer is None:
+        return False
+    sites = getattr(consumer, "capture_sites", None)
+    if sites is not None:
+        return (layer_id, location) in sites
+    return location in ("layer_input", "before_final_norm") and (
+        layer_id in consumer.capture_layers
+    )
+
+
+def dispatch_consumer_capture(
+    consumer: AuxHiddenStateConsumer,
+    layer_id: int,
+    hidden: torch.Tensor,
+    location: str,
+) -> None:
+    if getattr(consumer, "capture_sites", None) is not None:
+        consumer.capture(layer_id, hidden, location=location)
+    else:
+        consumer.capture(layer_id, hidden)
 
 
 @dataclass(frozen=True)
@@ -56,9 +83,17 @@ class ResidualCaptureModel:
     """Explicit support for full residuals before each layer and final norm.
 
     Layer N denotes the input to layer N; num_hidden_layers denotes the final
-    pre-norm residual. Implementations must dispatch these same boundaries to
-    both draft captures and any attached consumer.
+    pre-norm residual. Models may also expose additional tap locations (such as
+    ``"attn_input"`` for the post-input-layernorm attention input) via
+    ``get_supported_tap_locations``. Implementations must dispatch these
+    boundaries to both draft captures and any attached consumer.
     """
+
+    def get_residual_capture_num_layers(self) -> int:
+        return self.config.num_hidden_layers
+
+    def get_supported_tap_locations(self) -> tuple[str, ...]:
+        return ("layer_input",)
 
     def get_residual_capture_layout(self, layer_id: int, dtype: torch.dtype):
         """Override from model configuration for different boundary shapes/dtypes."""
@@ -85,6 +120,13 @@ class AuxHiddenStateList(list):
             self.consumer is not None and layer_id in self.consumer.capture_layers
         ):
             return partial(self.capture_layer, layer_id)
+        return None
+
+    def tap_callback(self, layer_id: int, location: str):
+        if consumer_wants_site(self.consumer, layer_id, location):
+            return partial(
+                dispatch_consumer_capture, self.consumer, layer_id, location=location
+            )
         return None
 
     def capture_layer(

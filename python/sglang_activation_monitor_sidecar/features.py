@@ -24,11 +24,17 @@ def _features_into(hidden, out, *, activation=None, **projection):
 
 
 class FeatureProjector:
-    def __init__(self, checkpoint: str | Path | LoadedCheckpoint, device="cpu"):
+    def __init__(
+        self,
+        checkpoint: str | Path | LoadedCheckpoint,
+        device="cpu",
+        *,
+        tap_ids: tuple[str, ...] | None = None,
+    ):
         self.checkpoint = (
             checkpoint
             if isinstance(checkpoint, LoadedCheckpoint)
-            else load_checkpoint(checkpoint)
+            else load_checkpoint(checkpoint, tap_ids=tap_ids)
         )
         config = self.config = self.checkpoint.config
         weights = self.checkpoint.weights
@@ -41,7 +47,7 @@ class FeatureProjector:
             self.output_width = len(config.outputs)
             return
         compute_dtype = TORCH_DTYPES[config.compute_dtype]
-        prefix = "" if config.architecture == "covariance" else "feature."
+        prefix = "" if config.architecture in ("covariance", "meanmax") else "feature."
         self.weight = weights[prefix + "weight"].to(self.device, compute_dtype)
         self.device = self.weight.device
         self.dtype = self.weight.dtype

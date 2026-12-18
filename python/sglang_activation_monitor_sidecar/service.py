@@ -817,16 +817,22 @@ class Sidecar:
                         features[j] = value
             values = [None] * len(requests)
             host_values = [None] * len(requests)
+            uses_tokens = getattr(scorer, "uses_token_ids", False)
+            allow_nan = getattr(scorer, "sparse_scores", False)
             try:
-                scored = scorer.score_batch(
-                    [features[j] for j in active], [histories[j] for j in active]
-                )
+                if uses_tokens:
+                    scored = scorer.score_batch(
+                        [features[j] for j in active],
+                        [histories[j] for j in active],
+                        token_ids=[batches[j].tokens for j in active],
+                    )
+                else:
+                    scored = scorer.score_batch(
+                        [features[j] for j in active], [histories[j] for j in active]
+                    )
                 host = self._to_cpu_batch(scored)
-                if (
-                    host
-                    and not torch.isfinite(torch.cat([value.scores for value in host]))
-                    .all()
-                    .item()
+                if host and not self._scores_valid(
+                    torch.cat([value.scores for value in host]), allow_nan=allow_nan
                 ):
                     raise ValueError("Nonfinite batch scores require isolated replay")
                 for j, value, cpu in zip(active, scored, host, strict=True):
@@ -835,9 +841,18 @@ class Sidecar:
                 # Isolate a malformed sequence; do not poison its batch peers.
                 for j in active:
                     try:
-                        values[j] = scorer.score_features(features[j], histories[j])
+                        if uses_tokens:
+                            values[j] = scorer.score_features(
+                                features[j], histories[j], token_ids=batches[j].tokens
+                            )
+                        else:
+                            values[j] = scorer.score_features(
+                                features[j], histories[j]
+                            )
                         host_values[j] = self._to_cpu_batch([values[j]])[0]
-                        if not torch.isfinite(host_values[j].scores).all().item():
+                        if not self._scores_valid(
+                            host_values[j].scores, allow_nan=allow_nan
+                        ):
                             host_values[j] = None
                     except (ValueError, RuntimeError):
                         pass
@@ -857,6 +872,12 @@ class Sidecar:
             except (ValueError, RuntimeError) as error:
                 self.errors += 1
                 self._fail(request, f"scoring_error: {error}")
+
+    @staticmethod
+    def _scores_valid(scores: torch.Tensor, *, allow_nan: bool) -> bool:
+        if allow_nan:
+            return not torch.isinf(scores).any().item()
+        return torch.isfinite(scores).all().item()
 
     @staticmethod
     def _to_cpu_batch(results):
@@ -1028,29 +1049,47 @@ class Sidecar:
             )
             for scores, value in zip(request.input_scores, values, strict=True):
                 scores.put_batch(start, value)
+        scorers = list(self.scorers.values())
+        dense_complete = all(
+            (
+                len(s.valid) >= request.prompt_len
+                if getattr(scorer, "sparse_scores", False)
+                else s.valid_count == request.prompt_len
+            )
+            for scorer, s in zip(scorers, request.input_scores, strict=True)
+        )
+        range_complete = end == request.prompt_len and all(
+            len(s.valid) >= end
+            and (getattr(scorer, "sparse_scores", False) or all(s.valid[start:end]))
+            for scorer, s in zip(scorers, request.input_scores, strict=True)
+        )
         complete = (
             request.terminal
             or request.unavailable is not None
-            or all(s.valid_count == request.prompt_len for s in request.input_scores)
-            or (
-                end == request.prompt_len
-                and all(
-                    len(s.valid) >= end and all(s.valid[start:end])
-                    for s in request.input_scores
-                )
-            )
+            or dense_complete
+            or range_complete
         )
         if not complete:
             # Do not advance a stream past scores that are still being computed.
-            for scores in request.input_scores:
+            for scorer, scores in zip(scorers, request.input_scores, strict=True):
                 end = min(end, len(scores.valid))
-                missing = scores.valid.find(b"\0", start, end)
-                if missing != -1:
-                    end = min(end, missing)
+                if not getattr(scorer, "sparse_scores", False):
+                    missing = scores.valid.find(b"\0", start, end)
+                    if missing != -1:
+                        end = min(end, missing)
             end = max(start, end)
         missing = complete and any(
-            len(s.valid) < end or not all(s.valid[start:end])
-            for s in request.input_scores
+            len(s.valid) < end
+            or (
+                getattr(scorer, "sparse_scores", False)
+                and request.unavailable is not None
+                and max(request.gap_position, request.replay_floor) < end
+            )
+            or (
+                not getattr(scorer, "sparse_scores", False)
+                and not all(s.valid[start:end])
+            )
+            for scorer, s in zip(scorers, request.input_scores, strict=True)
         )
         status = "running" if not complete else "completed"
         if missing:

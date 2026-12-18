@@ -386,6 +386,112 @@ class TestMonitorRuntime(CustomTestCase):
         for variant in variants:
             self.assertNotEqual(baseline.identity, variant.identity)
 
+    def test_multi_location_attn_input_taps_and_kimi_k3_capture(self):
+        from sglang.srt.models.kimi_k3 import (
+            KimiK31ForConditionalGeneration,
+            KimiK3DecoderLayer,
+            KimiK3ForConditionalGeneration,
+            KimiK3LinearForCausalLM,
+        )
+
+        # Build lightweight shells without allocating model weights.
+        lm = KimiK3LinearForCausalLM.__new__(KimiK3LinearForCausalLM)
+        torch.nn.Module.__init__(lm)
+        lm.config = SimpleNamespace(num_hidden_layers=3, hidden_size=4)
+        lm.model = SimpleNamespace(aux_hidden_state_consumer=None)
+        self.assertIsInstance(lm, ResidualCaptureModel)
+
+        vlm = KimiK31ForConditionalGeneration.__new__(KimiK31ForConditionalGeneration)
+        torch.nn.Module.__init__(vlm)
+        vlm.language_model = lm
+        self.assertIsInstance(vlm, KimiK3ForConditionalGeneration)
+        self.assertIsInstance(vlm, ResidualCaptureModel)
+
+        taps = residual_tap_specs(vlm, torch.bfloat16)
+        self.assertIn("layer.1.input", taps)
+        self.assertIn("layer.1.attn_input", taps)
+        self.assertIn("model.final_residual", taps)
+        self.assertEqual(taps["layer.1.attn_input"].location, "attn_input")
+        self.assertEqual(
+            taps["layer.1.attn_input"].representation, "normalized_residual"
+        )
+        self.assertEqual(taps["layer.1.attn_input"].token_shape, (4,))
+
+        # Both layer_input and attn_input on the same layer route independently.
+        seen = {}
+
+        class DualTapMonitor:
+            name = "dual"
+            tap_ids = ("layer.1.input", "layer.1.attn_input")
+            output_specs = (OutputSpec("diff", "logit"),)
+            identity = MonitorIdentity("dual", "1", "w", "c")
+
+            def allocate(self, allocation):
+                pass
+
+            def on_tap(self, tap_id, hidden):
+                seen[tap_id] = hidden.clone()
+
+            def run(self, step):
+                step.out[:, 0].copy_(
+                    (seen["layer.1.attn_input"] - seen["layer.1.input"]).float().sum(1)
+                )
+                step.out_valid.copy_(step.valid_rows)
+
+        runtime, _ = make_runtime(monitor=DualTapMonitor(), taps=taps)
+        capture = ResidualProbeCapture(runtime, taps)
+        vlm.set_aux_hidden_state_consumer(capture)
+        self.assertIs(lm.model.aux_hidden_state_consumer, capture)
+
+        runtime.prepare(batch(2))
+        pre = torch.ones((2, 4), dtype=torch.bfloat16)
+        post = torch.full((2, 4), 3.0, dtype=torch.bfloat16)
+        # Legacy capture(layer_id, hidden) routes to layer_input; location="attn_input" routes to attn_input.
+        capture.capture(1, pre)
+        capture.capture(1, post, location="attn_input")
+        capture.finish(2)
+        torch.testing.assert_close(
+            runtime.result(batch(2)).scores[:, 0], torch.full((2,), 8.0)
+        )
+
+        # Encoder-only VLM (language_model=None) rejects residual capture cleanly.
+        enc_only = KimiK3ForConditionalGeneration.__new__(KimiK3ForConditionalGeneration)
+        torch.nn.Module.__init__(enc_only)
+        enc_only.language_model = None
+        with self.assertRaisesRegex(ValueError, "encoder-only"):
+            residual_tap_specs(enc_only, torch.bfloat16)
+
+        # KimiK3DecoderLayer._attend fires capture_attn_input on active batches and skips idle batches.
+        layer = KimiK3DecoderLayer.__new__(KimiK3DecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.self_attn = lambda hidden_states, **kw: hidden_states + 1
+        layer.next_full_attention_layer_id = None
+        captured = []
+        active_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        idle_batch = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+        with patch(
+            "sglang.srt.models.kimi_k3.maybe_prefetch_next_kimi_full_attention_kv"
+        ):
+            out_idle = layer._attend(
+                post,
+                torch.arange(2),
+                idle_batch,
+                None,
+                capture_attn_input=captured.append,
+            )
+            self.assertEqual(len(captured), 0)
+            torch.testing.assert_close(out_idle, post)
+            out_active = layer._attend(
+                post,
+                torch.arange(2),
+                active_batch,
+                None,
+                capture_attn_input=captured.append,
+            )
+            self.assertEqual(len(captured), 1)
+            torch.testing.assert_close(captured[0], post)
+            torch.testing.assert_close(out_active, post + 1)
+
 
 if __name__ == "__main__":
     unittest.main()
